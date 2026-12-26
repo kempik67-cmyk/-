@@ -2,7 +2,13 @@
 -- MushroomFarm для WILD Script
 -- Цикл: гриб на дёрн -> костная мука -> топор -> рубим -> повтор
 -- В хотбаре должны быть: коричневый гриб, костная мука, топор.
--- v2: добавлены настраиваемые задержки (против «отката» блоков)
+-- v5:
+--   * при РУБКЕ и ПОДБОРЕ можно ходить где угодно, в том числе по блоку дёрна
+--   * при ПОСАДКЕ и РОСТЕ гриба игрок просто чуть-чуть отходит от дёрна (на 1-2 блока)
+--   * исправлен баг "стоит на месте и спамит": место для шага теперь можно
+--     выбирать и на траве (short_grass), а если Baritone не двигает —
+--     игрок отходит обычной клавишей "вперёд"
+--   * скрипт сам не останавливается
 -- ============================================================
 local m = api.module("MushroomFarm", "Бесконечная ферма коричневого гриба: гриб -> костная мука -> топор", "Misc")
 local MUSH, CAP, STEM = "brown_mushroom", "brown_mushroom_block", "mushroom_stem"
@@ -12,8 +18,16 @@ local function now() return api.millis() end
 local function say(msg)
   if api and api.chat then pcall(api.chat, "§a[Гриб] §f" .. tostring(msg)) end
 end
-
--- ---------- настройки (всё в pcall: если конструктора нет, берём значение по умолчанию) ----------
+-- сообщение не чаще чем раз в N мс (для одного и того же ключа)
+local sayT = {}
+local function sayEvery(key, ms, msg)
+  local t = now()
+  if t - (sayT[key] or -1e9) >= ms then
+    sayT[key] = t
+    say(msg)
+  end
+end
+-- ---------- настройки ----------
 local function mk(kind, ...)
   local f = m[kind]
   if type(f) ~= "function" then return nil end
@@ -28,7 +42,6 @@ local function get(s, d)
   end
   return d
 end
-
 -- ---------- диагностика ----------
 local function keysOf(t)
   local r = {}
@@ -47,46 +60,61 @@ local function dump()
     for i = 1, #line, 220 do say(line:sub(i, i + 219)) end
   end
 end
-
 -- общие настройки
-local sDelay    = mk("slider", "Задержка действий (мс)", 50, 600, 200, 10)
-local sRadius   = mk("slider", "Радиус поиска дёрна", 1, 6, 4, 1)
-local sAnyDirt  = mk("boolean", "Разрешить подзол/мицелий/землю", false)
-local sAuto     = mk("boolean", "Авто-поиск предметов в хотбаре", true)
-local sMush     = mk("slider", "Слот гриба (1-9)", 1, 9, 1, 1)
-local sBone     = mk("slider", "Слот костной муки (1-9)", 1, 9, 2, 1)
-local sAxe      = mk("slider", "Слот топора (1-9)", 1, 9, 3, 1)
-local sMaxBone  = mk("slider", "Макс. костной муки на гриб", 5, 100, 40, 1)
-
--- задержки рубки (подбирай, чтобы блоки не откатывались)
-local sBlockDelay  = mk("slider", "Рубка: пауза между блоками (мс)", 0, 50, 250, 10)
+local sDelay       = mk("slider", "Задержка действий (мс)", 10, 600, 200, 10)
+local sRadius      = mk("slider", "Радиус поиска дёрна", 1, 6, 4, 1)
+local sAnyDirt     = mk("boolean", "Разрешить подзол/мицелий/землю", false)
+local sAuto        = mk("boolean", "Авто-поиск предметов в хотбаре", true)
+local sMush        = mk("slider", "Слот гриба (1-9)", 1, 9, 1, 1)
+local sBone        = mk("slider", "Слот костной муки (1-9)", 1, 9, 2, 1)
+local sAxe         = mk("slider", "Слот топора (1-9)", 1, 9, 3, 1)
+local sOffGround   = mk("boolean", "При посадке/росте отходить от дёрна", true)
+-- задержки рубки
+local sBlockDelay  = mk("slider", "Рубка: пауза между блоками (мс)", 0, 30, 250, 10)
 local sPreDelay    = mk("slider", "Рубка: пауза перед началом копания (мс)", 0, 1500, 100, 10)
 local sDigRepeat   = mk("slider", "Рубка: интервал повтора удара (мс)", 50, 1500, 300, 10)
 local sTimeout     = mk("slider", "Рубка: таймаут на один блок (мс)", 500, 8000, 2500, 100)
 local sSwitchDelay = mk("slider", "Пауза после смены слота (мс)", 0, 1000, 150, 10)
 local sConfirm     = mk("slider", "Пауза-проверка отката в конце (мс)", 0, 3000, 600, 50)
 local sCleanWait   = mk("slider", "Ожидание подбора дропа (мс)", 0, 15000, 5000, 100)
-
-mk("button", "Диагностика API", function() dump() end)
-
+local sStill       = mk("slider", "Рубка: ждать неподвижности перед ударом (мс)", 0, 5, 5, 5)
+local sDigReach    = mk("slider", "Рубка: макс. дистанция до блока", 2, 4.5, 3.8, 0.1)
 -- ---------- нормализация id блоков и предметов ----------
-local function normId(v)
-  if v == nil then return nil end
-  local s
-  if type(v) == "string" then
-    s = v
-  elseif type(v) == "table" then
-    for _, f in ipairs({ "id", "key", "registryName", "item", "block", "type", "name" }) do
-      local c = v[f]
-      if type(c) == "table" then c = c.id or c.key or c.name end
-      if type(c) == "string" and c:match("^[%w_:%.%-/]+") then s = c break end
+local function field(v, f)
+  local ok, c = pcall(function() return v[f] end)
+  if not ok then return nil end
+  if type(c) == "function" then
+    local ok2, r = pcall(c, v)
+    if ok2 then c = r else c = nil end
+  end
+  return c
+end
+local function parseStr(s)
+  local mc = s:match("minecraft[:%.]([%w_]+)")
+  if mc then return mc:lower() end
+  s = s:gsub("%[.*", ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if s:match("^[%a_][%w_]*$") then return s:lower() end
+  if s:match("^[%a_ ]+$") then return (s:lower():gsub("%s+", "_")) end
+  return nil
+end
+local function normId(v, depth)
+  depth = depth or 0
+  if v == nil or depth > 2 then return nil end
+  if type(v) == "string" then return parseStr(v) end
+  if type(v) == "table" or type(v) == "userdata" then
+    for _, f in ipairs({ "id", "itemId", "key", "registryName", "item", "block", "type", "name", "translationKey" }) do
+      local c = field(v, f)
+      if c ~= nil and type(c) ~= "number" and type(c) ~= "boolean" then
+        local r = normId(c, depth + 1)
+        if r then return r end
+      end
     end
   end
-  if type(s) ~= "string" then s = tostring(v) end
-  local mc = s:match("minecraft:([%w_]+)")
-  if mc then return mc end
-  s = s:gsub("%[.*$", "")
-  if s:match("^[%w_]+$") then return s end
+  local ok, s = pcall(tostring, v)
+  if ok and type(s) == "string" then
+    local mc = s:match("minecraft[:%.]([%w_]+)")
+    if mc then return mc:lower() end
+  end
   return nil
 end
 local function isAir(id) return id == "air" or id == "cave_air" or id == "void_air" end
@@ -100,7 +128,6 @@ local function isGround(id)
   end
   return false
 end
-
 -- ---------- чтение мира ----------
 local blockFn
 local function blockId(x, y, z)
@@ -152,75 +179,175 @@ local function eyeDist(x, y, z)
   local dx, dy, dz = x - px, y - (py + EYE), z - pz
   return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
-
--- ---------- предметы и слот в руке ----------
-local itemFn
-local function resolveItemFn()
-  itemFn = nil
-  for _, n in ipairs({ "item", "getItem", "inventoryItem", "slotItem", "stack", "getStack", "getInventoryItem", "hotbarItem", "getHotbarItem", "getSlot", "slot" }) do
-    local f = player[n]
-    if type(f) == "function" then
-      for s = 0, 8 do
-        local ok, r = pcall(f, s)
-        if ok and r ~= nil then itemFn = f return end
-      end
-    end
+-- ---------- отслеживание движения (анти-откат блоков) ----------
+local motion = { sample = nil, stillSince = 0 }
+local function trackMotion()
+  local px, py, pz = ppos()
+  if not px then return end
+  local t = now()
+  local s = motion.sample
+  if not s then
+    motion.sample = { x = px, y = py, z = pz, t = t }
+    motion.stillSince = t
+    return
+  end
+  if t - s.t >= 50 then
+    local dx, dy, dz = px - s.x, py - s.y, pz - s.z
+    if math.sqrt(dx * dx + dy * dy + dz * dz) > 0.01 then motion.stillSince = t end
+    s.x, s.y, s.z, s.t = px, py, pz, t
   end
 end
+local function isStill()
+  return now() - motion.stillSince >= get(sStill, 450)
+end
+local function digReach() return get(sDigReach, 3.8) end
+-- ---------- предметы: чтение ВСЕХ слотов хотбара ----------
+local readSlot
+local readerName = "?"
 local function itemInfo(it)
   if it == nil then return nil, 0 end
   if type(it) == "table" and it.empty == true then return nil, 0 end
   local id = normId(it)
   if not id or isAir(id) then return nil, 0 end
   local cnt = 1
-  if type(it) == "table" then cnt = it.count or it.amount or it.size or 1 end
+  if type(it) == "table" or type(it) == "userdata" then
+    local c = field(it, "count") or field(it, "amount") or field(it, "size") or field(it, "stackSize")
+    if type(c) == "number" then cnt = c end
+  end
   return id, cnt
+end
+local callVariants = {
+  function(f, s) return f(s) end,
+  function(f, s) return f(player, s) end,
+}
+local bases = { 0, 1, 36 }
+local nameBlacklist = {
+  "hold", "owns", "click", "swap", "drop", "base", "select", "set", "use", "close", "open",
+  "quick", "throw", "pick", "move", "attack", "break", "dig", "interact", "place", "send",
+  "packet", "damage", "add", "can", "clip", "sneak", "sprint", "jump", "chat", "command",
+}
+local function badName(n)
+  local l = n:lower()
+  for _, b in ipairs(nameBlacklist) do
+    if l:find(b, 1, true) then return true end
+  end
+  return false
+end
+local function probe(f, variant, base)
+  local valid, anyOk = 0, false
+  for s = 0, 8 do
+    local ok, r = pcall(variant, f, s + base)
+    if ok then
+      if s == 0 then anyOk = true end
+      if itemInfo(r) then valid = valid + 1 end
+    end
+  end
+  return valid, anyOk
+end
+local function tryCandidate(label, f)
+  for _, variant in ipairs(callVariants) do
+    for _, base in ipairs(bases) do
+      local valid, firstOk = probe(f, variant, base)
+      if valid > 0 and (base ~= 0 or firstOk) then
+        readSlot = function(s)
+          local ok, r = pcall(variant, f, s + base)
+          return ok, r
+        end
+        readerName = label .. " (смещение " .. base .. ")"
+        return true
+      end
+    end
+  end
+  return false
+end
+local function resolveItemFn()
+  readSlot = nil
+  local tried = {}
+  local list = {}
+  local explicit = {
+    "item", "getItem", "inventoryItem", "slotItem", "stack", "getStack", "slot", "getSlot",
+    "stackInSlot", "getStackInSlot", "itemAt", "stackAt", "invItem", "hotbarItem", "getHotbar",
+    "hotbar", "getInventory", "inventory", "inv", "items",
+  }
+  for _, n in ipairs(explicit) do list[#list + 1] = n tried[n] = true end
+  for _, n in ipairs(keysOf(player)) do
+    local l = n:lower()
+    if not tried[n] and not badName(n)
+        and (l:find("item", 1, true) or l:find("stack", 1, true) or l:find("slot", 1, true)
+          or l:find("inv", 1, true) or l:find("hotbar", 1, true)) then
+      list[#list + 1] = n
+      tried[n] = true
+    end
+  end
+  for _, n in ipairs(list) do
+    local v = player[n]
+    if type(v) == "function" then
+      if tryCandidate("player." .. n, v) then return end
+    elseif type(v) == "table" then
+      local wrap = function(s)
+        local r = v[s]
+        if r == nil and type(v.get) == "function" then r = v.get(s) end
+        return r
+      end
+      if tryCandidate("player." .. n .. "[]", wrap) then return end
+      local hb = v.hotbar
+      if type(hb) == "table" then
+        local wrap2 = function(s) return hb[s] end
+        if tryCandidate("player." .. n .. ".hotbar[]", wrap2) then return end
+      end
+    end
+  end
+end
+local function scanHotbar()
+  local res, readable = {}, false
+  if not readSlot then return res, false end
+  for s = 0, 8 do
+    local ok, it = readSlot(s)
+    if ok then
+      local id, cnt = itemInfo(it)
+      if id then
+        readable = true
+        res[s] = { id = id, cnt = cnt }
+      end
+    end
+  end
+  return res, readable
+end
+local function showHotbar()
+  if not readSlot then resolveItemFn() end
+  if not readSlot then
+    say("§cНе удалось прочитать хотбар. Нажми «Диагностика API» и пришли список player.")
+    return
+  end
+  say("Чтение слотов: " .. readerName)
+  local res = scanHotbar()
+  for s = 0, 8 do
+    local e = res[s]
+    say(("Слот %d: %s"):format(s + 1, e and (e.id .. " x" .. e.cnt) or "пусто"))
+  end
 end
 local function matches(kind, id)
   if kind == "mush" then return id == MUSH end
   if kind == "bone" then return id == "bone_meal" end
   return id ~= nil and id:match("_axe$") ~= nil
 end
--- Сканирует ВСЕ 9 слотов хотбара. Если предмет есть в нескольких слотах,
--- остаёмся на текущем (пока в нём что-то осталось), иначе берём первый подходящий.
--- Пустые стаки (count <= 0) пропускаются, так что при окончании муки в одном
--- слоте скрипт автоматически перейдёт на другой слот с мукой.
 local function findSlot(kind)
-  if itemFn and get(sAuto, true) then
-    local first
-    for s = 0, 8 do
-      local ok, it = pcall(itemFn, s)
-      if ok then
-        local id, cnt = itemInfo(it)
-        if id and matches(kind, id) and (tonumber(cnt) or 1) > 0 then
-          if S.held == s then return s end
-          if not first then first = s end
-        end
+  if readSlot and get(sAuto, true) then
+    local res, readable = scanHotbar()
+    if readable then
+      for s = 0, 8 do
+        if res[s] and matches(kind, res[s].id) then return s end
       end
+      return nil
     end
-    return first
   end
   local st = (kind == "mush" and sMush) or (kind == "bone" and sBone) or sAxe
   return math.floor(get(st, 1)) - 1
 end
-
+-- ---------- состояние и смена слота ----------
 local S = {}
 local handles = {}
-
--- выводит в чат, что скрипт видит в хотбаре (для отладки)
-local function hotbarReport()
-  if not itemFn then say("§eЧтение предметов недоступно, слоты берутся из настроек.") return end
-  local parts = {}
-  for s = 0, 8 do
-    local ok, it = pcall(itemFn, s)
-    local id, cnt = nil, 0
-    if ok then id, cnt = itemInfo(it) end
-    parts[#parts + 1] = (s + 1) .. "=" .. (id and (id .. "x" .. tostring(cnt)) or "-")
-  end
-  say("Хотбар: " .. table.concat(parts, ", "))
-end
 local function hold(slot)
-  -- после смены слота ждём, пока сервер подтвердит смену
   if S.holdWait and now() < S.holdWait then return false end
   if S.held == slot then
     local ok, owns = pcall(player.ownsSlot)
@@ -251,7 +378,8 @@ local function releaseHandle(h)
     if ok and type(f) == "function" then pcall(f) return end
   end
 end
-
+mk("button", "Диагностика API", function() dump() end)
+mk("button", "Показать хотбар", function() showHotbar() end)
 -- ---------- поворот ----------
 local aimCands = {
   { "rotation", "lookAt", "xyz" }, { "rotation", "look", "ang" }, { "rotation", "set", "ang" },
@@ -284,7 +412,6 @@ local function aim(x, y, z)
   end
   return false
 end
-
 -- ---------- ванильные клавиши ----------
 local keyT = {}
 local function setKey(n, v)
@@ -296,8 +423,9 @@ local function releaseKey(n)
 end
 local function housekeep()
   if keyT.use and now() - keyT.use >= 110 then releaseKey("use") end
+  -- ручной шаг "вперёд" длится не дольше 350 мс
+  if keyT.forward and now() - keyT.forward >= 350 then releaseKey("forward") end
 end
-
 -- ---------- способы «использовать» и «копать» ----------
 local useS, digS = {}, {}
 local useVariants = {
@@ -326,13 +454,13 @@ local function buildStrategies()
 end
 local function nextUse()
   S.useIdx = S.useIdx + 1
-  if S.useIdx > #useS then S.useIdx = #useS return false end
+  if S.useIdx > #useS then S.useIdx = 1 end
   say("Меняю способ «использовать» на: " .. useS[S.useIdx].n)
   return true
 end
 local function nextDig()
   S.digIdx = S.digIdx + 1
-  if S.digIdx > #digS then S.digIdx = #digS return false end
+  if S.digIdx > #digS then S.digIdx = 1 end
   say("Меняю способ «копать» на: " .. digS[S.digIdx].n)
   return true
 end
@@ -361,7 +489,6 @@ local function digBlock(x, y, z)
   nextDig()
   return false
 end
-
 -- ---------- Baritone (ходьба и подбор дропа) ----------
 local goVariant
 local function goTo(x, y, z)
@@ -404,24 +531,36 @@ local function stopBaritone()
     if type(f) == "function" and pcall(f) then return end
   end
 end
-
 -- ---------- поиск мест ----------
 local ring = {
   { 0, 0 }, { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 },
   { 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 },
 }
-local function standingSpot(tx, tz, gy, skipCenter, ty)
+local function isGroundColumn(x, z)
+  local g = S.ground
+  return g ~= nil and g.x == x and g.z == z
+end
+-- Место, где можно встать.
+-- skipCenter    — не брать колонку (tx,tz)
+-- ty            — если задано, цель должна быть в пределах досягаемости рубки
+-- allowGround   — можно ли вставать на блок дёрна (при рубке: да)
+-- Над полом допускается трава/снег (они не мешают ходить).
+local function standingSpot(tx, tz, gy, skipCenter, ty, allowGround)
   for _, o in ipairs(ring) do
     if not (skipCenter and o[1] == 0 and o[2] == 0) then
       local x, z = tx + o[1], tz + o[2]
-      local below = blockId(x, gy, z)
-      if below and not isAir(below) and isAir(blockId(x, gy + 1, z)) and isAir(blockId(x, gy + 2, z)) then
-        local ok = true
-        if ty then
-          local dx, dy, dz = (tx + 0.5) - (x + 0.5), (ty + 0.5) - (gy + 1 + EYE), (tz + 0.5) - (z + 0.5)
-          ok = math.sqrt(dx * dx + dy * dy + dz * dz) <= REACH
+      if allowGround or not isGroundColumn(x, z) then
+        local below = blockId(x, gy, z)
+        local a1, a2 = blockId(x, gy + 1, z), blockId(x, gy + 2, z)
+        if below and not isAir(below) and not isReplaceable(below)
+            and a1 and a2 and isReplaceable(a1) and isReplaceable(a2) then
+          local ok = true
+          if ty then
+            local dx, dy, dz = (tx + 0.5) - (x + 0.5), (ty + 0.5) - (gy + 1 + EYE), (tz + 0.5) - (z + 0.5)
+            ok = math.sqrt(dx * dx + dy * dy + dz * dz) <= digReach()
+          end
+          if ok then return x, gy + 1, z end
         end
-        if ok then return x, gy + 1, z end
       end
     end
   end
@@ -441,14 +580,12 @@ local function findGround()
           local up = blockId(x, gy + 1, z)
           if isReplaceable(up) or up == MUSH or up == CAP or up == STEM then
             local hx, hz = (x + 0.5) - px, (z + 0.5) - pz
-            if not (math.abs(hx) < 0.8 and math.abs(hz) < 0.8) then
-              local clear = true
-              for k = 2, 9 do
-                if not isAir(blockId(x, gy + k, z)) then clear = false break end
-              end
-              local score = math.sqrt(hx * hx + hz * hz) + (clear and 0 or 50)
-              if not bd or score < bd then best, bd = { x = x, y = gy, z = z }, score end
+            local clear = true
+            for k = 2, 9 do
+              if not isAir(blockId(x, gy + k, z)) then clear = false break end
             end
+            local score = math.sqrt(hx * hx + hz * hz) + (clear and 0 or 50)
+            if not bd or score < bd then best, bd = { x = x, y = gy, z = z }, score end
           end
         end
       end
@@ -470,13 +607,55 @@ local function scanTargets()
   end
   return list
 end
-
+-- ---------- небольшой отход от дёрна (только при посадке/росте) ----------
+local function onGroundBlock()
+  local g = S.ground
+  if not g then return false end
+  local px, py, pz = ppos()
+  if not px then return false end
+  return math.abs(px - (g.x + 0.5)) < 0.8
+      and math.abs(pz - (g.z + 0.5)) < 0.8
+      and py >= g.y + 0.8 and py <= g.y + 2.2
+end
+-- шаг "вперёд" обычной клавишей в сторону точки (tx, tz)
+local function manualStep(tx, tz)
+  local px, py, pz = ppos()
+  if not px then return end
+  aim(tx, py + EYE, tz)
+  setKey("forward", true)
+  keyT.forward = now()
+end
+local function evacuate()
+  if now() < (S.evacT or 0) then return end
+  local g = S.ground
+  local px, py, pz = ppos()
+  if not px then return end
+  S.evacTries = (S.evacTries or 0) + 1
+  -- 1-2 попытки через Baritone, дальше (или если не вышло) — обычными клавишами
+  if S.evacTries <= 2 then
+    local sx, sy, sz = standingSpot(g.x, g.z, g.y, true)
+    if sx and goTo(sx, sy, sz) then
+      S.evacT = now() + 900
+      sayEvery("evac", 30000, "Чуть отхожу от дёрна, пока гриб сажается/растёт.")
+      return
+    end
+  end
+  local dx, dz = px - (g.x + 0.5), pz - (g.z + 0.5)
+  local len = math.sqrt(dx * dx + dz * dz)
+  if len < 0.05 then dx, dz, len = 1, 0, 1 end
+  stopBaritone()
+  manualStep(g.x + 0.5 + dx / len * 2.5, g.z + 0.5 + dz / len * 2.5)
+  S.evacT = now() + 400
+  sayEvery("evac2", 30000, "Отхожу от дёрна обычным шагом.")
+end
 -- ---------- состояния ----------
 local function cleanupAll()
   releaseKey("use")
   releaseKey("attack")
+  releaseKey("forward")
   setKey("use", false)
   setKey("attack", false)
+  setKey("forward", false)
   for _, h in ipairs(handles) do releaseHandle(h) end
   handles = {}
   stopBaritone()
@@ -506,11 +685,12 @@ local function ensureReach(x, y, z)
   if sx and goTo(sx, sy, sz) then
     S.moveUntil = now() + 4000
   else
-    fatal("Дёрн вне досягаемости, а Baritone недоступен. Подойди ближе и включи снова.")
+    sayEvery("reach", 15000, "§eДёрн далеко и дойти не получается — ищу дёрн заново.")
+    S.ground, S.st = nil, "find"
+    stopBaritone()
   end
   return false
 end
-
 local function stBoot()
   resolveItemFn()
   buildStrategies()
@@ -522,10 +702,18 @@ local function stBoot()
   local below = blockId(math.floor(px), math.floor(py) - 1, math.floor(pz))
   if not below then
     dump()
-    return fatal("Не нашёл функцию чтения блока в world.. Список функций выведен в чат, пришли его мне.")
+    return fatal("Не нашёл функцию чтения блока в world. Список функций выведен в чат, пришли его мне.")
   end
-  if not itemFn and get(sAuto, true) then
-    say("§eНе нашёл чтение предметов: беру слоты из настроек (гриб 1, мука 2, топор 3).")
+  if readSlot then
+    say("Хотбар читается через: " .. readerName)
+    local res = scanHotbar()
+    local parts = {}
+    for s = 0, 8 do
+      if res[s] then parts[#parts + 1] = (s + 1) .. "=" .. res[s].id end
+    end
+    say("Найдено в хотбаре: " .. (#parts > 0 and table.concat(parts, ", ") or "ничего"))
+  elseif get(sAuto, true) then
+    say("§eНе нашёл чтение предметов: беру слоты из настроек (гриб 1, мука 2, топор 3). Нажми «Диагностика API».")
   end
   say("Запущено. Способы: использовать=" .. useS[1].n .. ", копать=" .. digS[1].n)
   S.st = "find"
@@ -535,10 +723,10 @@ local function stFind()
   local g = findGround()
   if g then
     S.ground, S.st, S.tries = g, "place", 0
+    S.evacTries = 0
     say(("Дёрн: %d %d %d"):format(g.x, g.y, g.z))
-  elseif now() - (S.warnT or 0) > 5000 then
-    S.warnT = now()
-    say("§eРядом нет дёрна (подойди к блоку травы).")
+  else
+    sayEvery("nogr", 10000, "§eРядом нет дёрна (подойди к блоку травы).")
   end
 end
 local function stPlace()
@@ -552,18 +740,15 @@ local function stPlace()
   if not ensureReach(g.x + 0.5, g.y + 1, g.z + 0.5) then return end
   local slot = findSlot("mush")
   if not slot then
-    S.noMush = S.noMush or now()
-    if now() - S.noMush > 5000 then return fatal("Нет коричневого гриба в хотбаре.") end
+    sayEvery("nomush", 10000, "§eНет коричневого гриба в хотбаре — жду...")
     return
   end
-  S.noMush = nil
   if not hold(slot) then return end
   S.tries = S.tries + 1
   if S.tries > 6 then
     S.tries = 0
-    if not nextUse() then
-      return fatal("Гриб не ставится. Проверь: уровень света < 13, над дёрном свободно, верный блок.")
-    end
+    nextUse()
+    sayEvery("noplace", 15000, "§eГриб не ставится. Проверь: свет < 13, над дёрном свободно. Продолжаю пробовать.")
   end
   useBlock(g.x, g.y, g.z, g.x + 0.5, g.y + 1.0, g.z + 0.5)
 end
@@ -582,50 +767,30 @@ local function stGrow()
   if not ensureReach(g.x + 0.5, g.y + 1, g.z + 0.5) then return end
   local slot = findSlot("bone")
   if not slot then
-    -- ждём чуть-чуть: инвентарь мог не успеть обновиться после смены стака
-    S.noBone = S.noBone or now()
-    if now() - S.noBone > 1500 then
-      hotbarReport()
-      return fatal("Костная мука закончилась во всех слотах хотбара.")
-    end
+    sayEvery("nobone", 10000, "§eКостная мука не найдена в хотбаре — жду...")
     return
   end
-  S.noBone = nil
-  if S.boneSlot ~= slot then
-    -- сменился слот с мукой: сбрасываем счётчики сравнения количества
-    S.boneSlot, S.prevBone, S.noDrop = slot, nil, 0
-    if S.boneSlotSeen then say("Переключаюсь на костную муку в слоте " .. (slot + 1)) end
-  end
-  S.boneSlotSeen = true
   if not hold(slot) then return end
   S.bone = S.bone + 1
-  if S.bone > get(sMaxBone, 40) then
-    return fatal("Гриб не вырастает. Нужно свободное место примерно 7x7x8 над дёрном.")
+  if S.bone % 60 == 0 then
+    sayEvery("slowgrow", 30000, "§eГриб долго не растёт (" .. S.bone .. " муки). Нужно место ~7x7x8 над дёрном. Продолжаю.")
   end
-  if itemFn and not S.noCheck then
-    local ok, it = pcall(itemFn, slot)
+  if readSlot and not S.noCheck then
+    local ok, it = readSlot(slot)
     if ok then
       local _, c = itemInfo(it)
       if S.prevBone and c >= S.prevBone then S.noDrop = (S.noDrop or 0) + 1 else S.noDrop = 0 end
       S.prevBone = c
       if S.noDrop >= 6 then
         S.noDrop = 0
-        if not nextUse() then S.noCheck = true end
+        nextUse()
       end
     end
   end
   useBlock(g.x, g.y + 1, g.z, g.x + 0.5, g.y + 1.2, g.z + 0.5)
 end
-
 local function skipKey(c) return c.x .. "," .. c.y .. "," .. c.z end
-
--- Рубка с настраиваемыми задержками:
---  * пауза после смены слота на топор       (sSwitchDelay)
---  * пауза между блоками                    (sBlockDelay)
---  * пауза перед началом копания нового блока (sPreDelay)
---  * интервал повтора удара                 (sDigRepeat)
---  * таймаут на один блок                   (sTimeout)
---  * пауза-проверка отката в конце          (sConfirm)
+-- Рубка: можно ходить где угодно, в том числе по блоку дёрна.
 local function stHarvest()
   local g = S.ground
   local axe = findSlot("axe")
@@ -638,30 +803,36 @@ local function stHarvest()
   if not S.targets then
     S.targets, S.skipped, S.fresh = scanTargets(), S.skipped or {}, true
   end
-
-  -- текущая цель
   local t = S.target
   if t then
     local id = blockId(t.x, t.y, t.z)
     if id ~= CAP and id ~= STEM then
-      -- блок сломан: отпускаем кнопку и выдерживаем паузу до следующего
       releaseKey("attack")
       S.target, S.digFails, t = nil, 0, nil
       S.nextAllowed = now() + get(sBlockDelay, 250)
-    elseif eyeDist(t.x + 0.5, t.y + 0.5, t.z + 0.5) > REACH + 0.6 then
+    elseif eyeDist(t.x + 0.5, t.y + 0.5, t.z + 0.5) > digReach() + 0.6 then
       releaseKey("attack")
       S.target, t = nil, nil
+    elseif not isStill() then
+      releaseKey("attack")
+      S.digStart = math.max(S.digStart, now() + get(sPreDelay, 100))
+      return
     elseif now() - S.digStart > get(sTimeout, 2500) then
       releaseKey("attack")
       S.digFails, S.digStart = (S.digFails or 0) + 1, now() + get(sPreDelay, 100)
       if S.digFails >= 3 then
         S.digFails = 0
-        if not nextDig() then S.skipped[skipKey(t)] = true S.target, t = nil, nil end
+        nextDig()
+        S.digRounds = (S.digRounds or 0) + 1
+        if S.digRounds >= math.max(1, #digS) then
+          S.digRounds = 0
+          S.skipped[skipKey(t)] = true
+          S.target, t = nil, nil
+        end
       end
       return
     else
       S.aimPoint = { t.x + 0.5, t.y + 0.5, t.z + 0.5 }
-      -- пауза перед началом копания (даём прицелу и серверу «устаканиться»)
       if now() < S.digStart then return end
       local s = digS[S.digIdx]
       if s and s.n == "key" then
@@ -673,11 +844,7 @@ local function stHarvest()
       return
     end
   end
-
-  -- пауза между блоками
   if now() < (S.nextAllowed or 0) then return end
-
-  -- выбор новой цели
   local best, bd
   for i = #S.targets, 1, -1 do
     local c = S.targets[i]
@@ -696,7 +863,6 @@ local function stHarvest()
       releaseKey("attack")
       return
     end
-    -- список опустел: ждём и пересканируем (вдруг блоки откатились)
     if not S.confirmT then S.confirmT = now() return end
     if now() - S.confirmT < get(sConfirm, 600) then return end
     S.confirmT = nil
@@ -705,14 +871,15 @@ local function stHarvest()
   end
   S.fresh = false
   S.confirmT = nil
-  if bd <= REACH then
+  if bd <= digReach() then
+    stopBaritone()
+    setKey("forward", false)
     S.target, S.digStart, S.digFails = best, now() + get(sPreDelay, 100), 0
     S.lastDig = 0
     S.moveUntil, S.spot = nil, nil
     return
   end
-
-  -- нужно подойти
+  -- нужно подойти (вставать можно и на дёрн)
   if S.spot then
     local px, _, pz = ppos()
     if px and math.abs(px - (S.spot.x + 0.5)) < 0.8 and math.abs(pz - (S.spot.z + 0.5)) < 0.8 then
@@ -725,14 +892,13 @@ local function stHarvest()
     S.spot, S.moveUntil = nil, nil
     return
   end
-  local sx, sy, sz = standingSpot(best.x, best.z, g.y, false, best.y)
+  local sx, sy, sz = standingSpot(best.x, best.z, g.y, false, best.y, true)
   if sx and goTo(sx, sy, sz) then
     S.spot, S.moveUntil = { x = sx, y = sy, z = sz }, now() + 5000
   else
     S.skipped[skipKey(best)] = true
   end
 end
-
 local function stCleanup()
   if not S.cleanStart then
     S.cleanStart = now()
@@ -743,11 +909,22 @@ local function stCleanup()
   S.cleanStart = nil
   S.cycles = S.cycles + 1
   S.st, S.tries = "place", 0
+  S.evacTries = 0
   say("Цикл " .. S.cycles .. " завершён, начинаю заново.")
 end
-
 local function step()
+  trackMotion()
   housekeep()
+  -- Отходим от дёрна ТОЛЬКО при посадке и росте. Рубка и подбор — ходим где угодно.
+  if get(sOffGround, true) and S.ground and (S.st == "place" or S.st == "grow") then
+    if onGroundBlock() then
+      releaseKey("attack")
+      evacuate()
+      return
+    else
+      S.evacTries = 0
+    end
+  end
   if S.aimPoint and (S.st == "place" or S.st == "grow" or S.st == "harvest") then
     aim(S.aimPoint[1], S.aimPoint[2], S.aimPoint[3])
   end
@@ -764,7 +941,6 @@ local function step()
     if api.actionbar then pcall(api.actionbar, "§aГриб: цикл " .. S.cycles .. " | " .. tostring(S.st)) end
   end
 end
-
 -- ---------- события модуля ----------
 m.onEnable(function()
   reset()
@@ -776,13 +952,23 @@ end)
 m.on("Update", function()
   if not S.st or S.st == "dead" then return end
   local ok, err = pcall(step)
-  if not ok then
+  if ok then
+    if S.errs and now() - (S.errT or 0) > 10000 then S.errs = 0 end
+  else
     S.errs = (S.errs or 0) + 1
-    if now() - (S.errT or 0) > 3000 then
+    if now() - (S.errT or 0) > 5000 then
       S.errT = now()
       say("§cОшибка: " .. tostring(err))
     end
-    if S.errs > 30 then fatal("Слишком много ошибок, останавливаюсь.") end
+    if S.errs > 30 then
+      S.errs = 0
+      releaseKey("attack")
+      releaseKey("use")
+      releaseKey("forward")
+      stopBaritone()
+      S.target, S.targets, S.spot, S.moveUntil = nil, nil, nil, nil
+      S.st = "find"
+      say("§eМного ошибок подряд — перезапускаю поиск дёрна (скрипт не останавливается).")
+    end
   end
 end)
--- до включения модуля скрипт ничего не делает (S.st == nil)
